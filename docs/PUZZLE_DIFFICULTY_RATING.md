@@ -120,3 +120,22 @@ Executed on `core-pack-v5` (`sha256:4f8726cd64c8e490708f9c6b7b411dad3736d5936c04
 Every 100-Elo bucket in the recalculated `arrow_duel_rating` distribution retains ample inventory (minimum `45,174` in `700–799`, `58,371` in `2000–2099`, `106,463` in `2100–2200`, and `265,005` in `600–699`).
 
 The full sidecar SQLite (`arrow-duel-ratings-maia3-5m.sqlite.zst`), JSON report, and SHA-256 checksums are published under release tag `arrow-duel-ratings-maia3-5m-2026-11-27` in this repository.
+
+---
+
+## 4. Full Online Lichess Corpus Arrow Duel Recalculation (`4,044,934` rows, `[600, 2800]`)
+
+`rate_arrow_duel_puzzles.py` also accepts presolved CSV files or directories (`presolved/split_1..8.csv`, 4,824,507 total rows) with configurable `--max-rating` and optional `--seed-sidecar` exact reuse.
+
+Executed on the July 2025 depth-20 presolved corpus (`sha256:b893201310c09d6aba8a647e1258f9e263149c02197b955bb821209b8abcb228`, **4,044,934** non-promotion Arrow Duel-eligible rows; 19,826 promotion candidates retained as Standard-only / fallback) with `UofTCSSLab/Maia3-5M`, `--max-rating 2800`, and exact reuse of `1,162,064` un-clamped Core Pack sidecar rows (Apple Silicon MPS, `82.3` minutes for the remaining `2,882,870` rows at ~587 puzzles/s):
+
+- **Full-calculation Arrow Duel rating (`check = 1.0`, `[600, 2800]`):**
+  - Mean `1375.9`, median `1323`, std `600.1`, Pearson **`r = 0.6153`**, Spearman **`rho = 0.5740`**
+  - **76.23%** remain within `±300 Elo` of original Lichess rating (median shift `+56 Elo`, MAD `162 Elo`)
+  - **20.93%** drop by `>= 400 Elo`; **10.77%** (`435,443` puzzles) score above `2200`
+- **Consistency vs. App Core Pack v6 (`[600, 2200]`):**
+  - Across all `1,392,969` Core Pack v6 puzzles, **96.02%** (`1,337,464`) match **bit-for-bit (`delta = 0`)**.
+  - Only **3.98%** (`55,483`) change when uncapped to `2800` (all were previously capped at `2200`, average shift `+74.0 Elo`, p90 `2345`, max `2391`, `0` above `2400`).
+  - Per-bucket means and medians across `600–1999` agree within `±1–4 Elo` between Core Pack v6 and the full online corpus.
+
+Published under release tag `online-arrow-duel-ratings-maia3-5m-2026-11-30` (`online-arrow-duel-ratings-maia3-5m-2800.sqlite.zst`, `75.1 MiB`).

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compute Maia-backed Arrow Duel difficulty ratings for a Chessticize Core Pack."""
+"""Compute Maia-backed Arrow Duel difficulty ratings for a Core Pack SQLite DB or presolved CSV corpus."""
 
 from __future__ import annotations
 
 import argparse
+import csv
 import hashlib
 import json
 import math
@@ -442,6 +443,171 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def is_csv_input(path: Path) -> bool:
+    return path.is_dir() or path.suffix.lower() == ".csv"
+
+
+def resolve_csv_inputs(path: Path) -> list[Path]:
+    if path.is_dir():
+        files = sorted(p for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".csv")
+        if not files:
+            raise ValueError(f"No CSV files found in directory: {path}")
+        return files
+    if not path.is_file():
+        raise FileNotFoundError(f"CSV input not found: {path}")
+    return [path]
+
+
+def sha256_csv_inputs(paths: Sequence[Path]) -> str:
+    if len(paths) == 1:
+        return sha256_file(paths[0])
+    manifest = hashlib.sha256()
+    for p in paths:
+        manifest.update(f"{p.name}:{sha256_file(p)}\n".encode("utf-8"))
+    return manifest.hexdigest()
+
+
+def is_csv_arrow_duel_eligible(
+    blunder: str,
+    best_move: str,
+    best_eval: float,
+    blunder_eval: float,
+) -> bool:
+    """Match chessticize-server's applyArrowDuelFilter + Maia-3 non-promotion requirement."""
+    if not blunder or not best_move or blunder == best_move:
+        return False
+    if len(blunder) != 4 or len(best_move) != 4:
+        return False
+    return (
+        (blunder_eval > 0.0 and best_eval <= 60.0 and (blunder_eval - best_eval) > 200.0)
+        or (blunder_eval < 0.0 and best_eval >= -60.0 and (best_eval - blunder_eval) > 200.0)
+    )
+
+
+def iter_csv_arrow_duel_rows(paths: Sequence[Path]):
+    """Yield (total_scanned_delta_is_1, ArrowDuelPuzzleRow | None) or yield eligible rows with counters."""
+    for csv_path in paths:
+        with csv_path.open("r", encoding="utf-8", newline="") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, None)
+            if not header:
+                continue
+            for row in reader:
+                if len(row) < 13:
+                    yield None
+                    continue
+                puzzle_id = row[0].strip()
+                fen = row[1].strip()
+                moves_str = row[2].strip()
+                if not puzzle_id or not fen or not moves_str:
+                    yield None
+                    continue
+                first_space = moves_str.find(" ")
+                blunder = moves_str if first_space < 0 else moves_str[:first_space]
+                best_move = row[11].strip()
+                try:
+                    rating = int(row[3])
+                    best_eval = float(row[10])
+                    blunder_eval = float(row[12])
+                except ValueError:
+                    yield None
+                    continue
+                if not is_csv_arrow_duel_eligible(blunder, best_move, best_eval, blunder_eval):
+                    yield None
+                    continue
+                yield ArrowDuelPuzzleRow(
+                    puzzle_id=puzzle_id,
+                    rating=rating,
+                    fen_raw=fen,
+                    bestmove_raw=best_move,
+                    blunder_raw=blunder,
+                )
+
+
+def load_compatible_seed_rows(
+    seed_path: Path,
+    *,
+    model_identity: dict[str, object],
+    elos: Sequence[int],
+    min_rating: int,
+    max_rating: int,
+    target_prob: float,
+    full_check_rate: float,
+    sprint_check_rate: float,
+) -> dict[str, tuple[int, int, int, int, int, int, int, int]]:
+    """
+    Load exact reusable rows from an existing Maia-3 sidecar SQLite database.
+
+    A row is reusable without re-running Maia-3 when:
+    - Model identity (checkpointSha256 when present, else family+name) matches.
+    - Formula parameters (eloGrid, targetProb, check rates, minRating) match.
+    - Either maxRating matches, OR both arrow_duel_rating and arrow_duel_rating_sprint
+      are strictly below min(seedMaxRating, max_rating) (so clamping cannot differ).
+    """
+    seed_conn = sqlite3.connect(f"file:{seed_path}?mode=ro&immutable=1", uri=True)
+    try:
+        id_row = seed_conn.execute(
+            "SELECT value FROM analysis_metadata WHERE key = 'identity'"
+        ).fetchone()
+        if not id_row:
+            raise ValueError(f"Seed sidecar {seed_path} is missing analysis_metadata.identity")
+        seed_id = json.loads(id_row[0])
+        seed_model = seed_id.get("model", {})
+        if "checkpointSha256" in model_identity or "checkpointSha256" in seed_model:
+            if seed_model.get("checkpointSha256") != model_identity.get("checkpointSha256"):
+                raise ValueError("Seed sidecar model checkpointSha256 mismatch")
+        elif (
+            seed_model.get("family") != model_identity.get("family")
+            or seed_model.get("name") != model_identity.get("name")
+        ):
+            raise ValueError("Seed sidecar model identity mismatch")
+
+        seed_formula = seed_id.get("formula", {})
+        if (
+            seed_formula.get("name") != "prompted-comparison-3pl-irt-v1"
+            or list(seed_formula.get("eloGrid", [])) != list(elos)
+            or float(seed_formula.get("targetProb", -1)) != float(target_prob)
+            or float(seed_formula.get("fullCheckRate", -1)) != float(full_check_rate)
+            or float(seed_formula.get("sprintCheckRate", -1)) != float(sprint_check_rate)
+            or int(seed_formula.get("minRating", -1)) != int(min_rating)
+        ):
+            raise ValueError("Seed sidecar formula parameters mismatch")
+
+        seed_max = int(seed_formula.get("maxRating", DEFAULT_MAX_RATING))
+        if seed_max == max_rating:
+            sql = """
+                SELECT puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
+                       q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
+                FROM arrow_duel_ratings
+            """
+            params: tuple[Any, ...] = ()
+        else:
+            strict_cap = min(seed_max, max_rating)
+            sql = """
+                SELECT puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
+                       q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
+                FROM arrow_duel_ratings
+                WHERE arrow_duel_rating < ? AND arrow_duel_rating_sprint < ?
+            """
+            params = (strict_cap, strict_cap)
+
+        reusable: dict[str, tuple[int, int, int, int, int, int, int, int]] = {}
+        for row in seed_conn.execute(sql, params):
+            reusable[row[0]] = (
+                int(row[1]),
+                int(row[2]),
+                int(row[3]),
+                int(row[4]),
+                int(row[5]),
+                int(row[6]),
+                int(row[7]),
+                int(row[8]),
+            )
+        return reusable
+    finally:
+        seed_conn.close()
+
+
 def build_identity(
     *,
     input_path: Path,
@@ -591,6 +757,8 @@ def build_report(
     total_pack_puzzles: int,
     total_eligible: int,
     elapsed_seconds: float,
+    min_rating: int = DEFAULT_MIN_RATING,
+    max_rating: int = DEFAULT_MAX_RATING,
 ) -> dict[str, object]:
     rows = out_conn.execute(
         """
@@ -616,6 +784,8 @@ def build_report(
             total_pack_puzzles=total_pack_puzzles,
             total_eligible=total_eligible,
             elapsed_seconds=elapsed_seconds,
+            min_rating=min_rating,
+            max_rating=max_rating,
         )
 
     orig = np.fromiter((r[1] for r in rows), dtype=np.float64, count=n)
@@ -656,9 +826,12 @@ def build_report(
             "shareRiseAtLeast400": round(float((diff >= 400).mean()), 4),
         }
 
+    orig_lower = min(min_rating, int(math.floor(float(orig.min()) / 200.0) * 200))
+    orig_upper = max(max_rating, int(math.ceil(float(orig.max()) / 200.0) * 200))
     orig_buckets = []
-    for lo in range(600, 2200, 200):
-        hi = lo + 200 if lo < 2000 else 2201
+    for lo in range(orig_lower, orig_upper, 200):
+        is_last = lo + 200 >= orig_upper
+        hi = orig_upper + 1 if is_last else lo + 200
         mask = (orig >= lo) & (orig < hi)
         cnt = int(mask.sum())
         if cnt == 0:
@@ -668,7 +841,7 @@ def build_report(
         orig_buckets.append(
             {
                 "minOriginalRating": lo,
-                "maxOriginalRating": 2200 if lo == 2000 else lo + 199,
+                "maxOriginalRating": orig_upper if is_last else lo + 199,
                 "count": cnt,
                 "adMean": round(float(sub.mean()), 1),
                 "adP10": int(round(float(p10))),
@@ -679,13 +852,14 @@ def build_report(
         )
 
     ad_buckets = []
-    for lo in range(600, 2200, 100):
-        hi = lo + 100 if lo < 2100 else 2201
+    for lo in range(min_rating, max_rating, 100):
+        is_last = lo + 100 >= max_rating
+        hi = max_rating + 1 if is_last else lo + 100
         cnt = int(((ad >= lo) & (ad < hi)).sum())
         ad_buckets.append(
             {
                 "minRating": lo,
-                "maxRating": 2200 if lo == 2100 else lo + 99,
+                "maxRating": max_rating if is_last else lo + 99,
                 "count": cnt,
             }
         )
@@ -733,6 +907,8 @@ def _build_report_stdlib(
     total_pack_puzzles: int,
     total_eligible: int,
     elapsed_seconds: float,
+    min_rating: int = DEFAULT_MIN_RATING,
+    max_rating: int = DEFAULT_MAX_RATING,
 ) -> dict[str, object]:
     n = len(rows)
     orig = [float(r[1]) for r in rows]
@@ -789,16 +965,19 @@ def _build_report_stdlib(
             "shareRiseAtLeast400": round(sum(1 for d in diff if d >= 400) / n, 4),
         }
 
+    orig_lower = min(min_rating, int(math.floor(min(orig) / 200.0) * 200))
+    orig_upper = max(max_rating, int(math.ceil(max(orig) / 200.0) * 200))
     orig_buckets = []
-    for lo in range(600, 2200, 200):
-        hi = lo + 200 if lo < 2000 else 2201
+    for lo in range(orig_lower, orig_upper, 200):
+        is_last = lo + 200 >= orig_upper
+        hi = orig_upper + 1 if is_last else lo + 200
         sub = [a for o, a in zip(orig, ad) if lo <= o < hi]
         if not sub:
             continue
         orig_buckets.append(
             {
                 "minOriginalRating": lo,
-                "maxOriginalRating": 2200 if lo == 2000 else lo + 199,
+                "maxOriginalRating": orig_upper if is_last else lo + 199,
                 "count": len(sub),
                 "adMean": round(mean(sub), 1),
                 "adP10": int(round(percentile(sub, 10.0))),
@@ -809,13 +988,14 @@ def _build_report_stdlib(
         )
 
     ad_buckets = []
-    for lo in range(600, 2200, 100):
-        hi = lo + 100 if lo < 2100 else 2201
+    for lo in range(min_rating, max_rating, 100):
+        is_last = lo + 100 >= max_rating
+        hi = max_rating + 1 if is_last else lo + 100
         cnt = sum(1 for v in ad if lo <= v < hi)
         ad_buckets.append(
             {
                 "minRating": lo,
-                "maxRating": 2200 if lo == 2100 else lo + 99,
+                "maxRating": max_rating if is_last else lo + 99,
                 "count": cnt,
             }
         )
@@ -855,6 +1035,79 @@ def _build_report_stdlib(
     }
 
 
+def _score_and_insert_batch(
+    out_conn: sqlite3.Connection,
+    scorer: PairwisePolicyScorer,
+    batch: Sequence[ArrowDuelPuzzleRow],
+    row_encoding: str,
+    elos: Sequence[int],
+    *,
+    min_rating: int,
+    max_rating: int,
+) -> None:
+    q_mat = scorer.score_batch(batch, row_encoding, elos)
+    orig_vals: Any = (
+        np.fromiter((r.rating for r in batch), dtype=np.int32, count=len(batch))
+        if np is not None
+        else [r.rating for r in batch]
+    )
+    ad_full = solve_prompted_arrow_duel_batch(
+        orig_vals,
+        elos,
+        q_mat,
+        target_prob=DEFAULT_TARGET_PROB,
+        check_rate=DEFAULT_FULL_CHECK_RATE,
+        min_rating=min_rating,
+        max_rating=max_rating,
+    )
+    ad_sprint = solve_prompted_arrow_duel_batch(
+        orig_vals,
+        elos,
+        q_mat,
+        target_prob=DEFAULT_TARGET_PROB,
+        check_rate=DEFAULT_SPRINT_CHECK_RATE,
+        min_rating=min_rating,
+        max_rating=max_rating,
+    )
+    if np is not None:
+        q_bp = np.clip(np.rint(np.asarray(q_mat, dtype=np.float32) * 10000.0), 0, 10000).astype(np.int32)
+        insert_rows = [
+            (
+                batch[i].puzzle_id,
+                int(orig_vals[i]),
+                int(ad_full[i]),
+                int(ad_sprint[i]),
+                int(q_bp[i, 0]),
+                int(q_bp[i, 1]),
+                int(q_bp[i, 2]),
+                int(q_bp[i, 3]),
+                int(q_bp[i, 4]),
+            )
+            for i in range(len(batch))
+        ]
+    else:
+        insert_rows = [
+            (
+                batch[i].puzzle_id,
+                int(orig_vals[i]),
+                int(ad_full[i]),
+                int(ad_sprint[i]),
+                *(max(0, min(10000, int(round(float(q_mat[i][j]) * 10000.0)))) for j in range(5)),
+            )
+            for i in range(len(batch))
+        ]
+    with out_conn:
+        out_conn.executemany(
+            """
+            INSERT OR REPLACE INTO arrow_duel_ratings (
+              puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
+              q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            insert_rows,
+        )
+
+
 def run_rating_job(
     *,
     input_path: Path,
@@ -862,6 +1115,9 @@ def run_rating_job(
     scorer: PairwisePolicyScorer,
     report_path: Path | None = None,
     elos: Sequence[int] = DEFAULT_ELO_GRID,
+    min_rating: int = DEFAULT_MIN_RATING,
+    max_rating: int = DEFAULT_MAX_RATING,
+    seed_sidecar_path: Path | None = None,
     batch_size: int = 1024,
     limit: int | None = None,
     overwrite: bool = False,
@@ -871,23 +1127,40 @@ def run_rating_job(
     if tuple(elos) != DEFAULT_ELO_GRID:
         raise ValueError(f"Expected canonical Elo grid {DEFAULT_ELO_GRID}, got {tuple(elos)}")
 
-    src_conn = sqlite3.connect(f"file:{input_path}?mode=ro", uri=True)
-    try:
+    csv_mode = is_csv_input(input_path)
+    src_conn: sqlite3.Connection | None = None
+    csv_paths: list[Path] = []
+    if csv_mode:
+        csv_paths = resolve_csv_inputs(input_path)
+        row_encoding = "csv-fen-v1"
+        input_sha256 = sha256_csv_inputs(csv_paths)
+        total_pack_puzzles = 0
+        total_eligible = 0
+        for row_or_none in iter_csv_arrow_duel_rows(csv_paths):
+            total_pack_puzzles += 1
+            if row_or_none is not None:
+                total_eligible += 1
+    else:
+        src_conn = sqlite3.connect(f"file:{input_path}?mode=ro", uri=True)
         layout = validate_pack(src_conn)
-        where_sql = arrow_duel_input_sql(layout.row_encoding)
+        row_encoding = layout.row_encoding
+        where_sql = arrow_duel_input_sql(row_encoding)
+        total_pack_puzzles = layout.puzzle_count
         total_eligible = int(
             src_conn.execute(f"SELECT COUNT(*) FROM puzzles p WHERE {where_sql}").fetchone()[0]
         )
-        effective_total = min(total_eligible, limit) if limit is not None else total_eligible
         input_sha256 = sha256_file(input_path)
+
+    try:
+        effective_total = min(total_eligible, limit) if limit is not None else total_eligible
         identity = build_identity(
             input_path=input_path,
             input_sha256=input_sha256,
-            row_encoding=layout.row_encoding,
+            row_encoding=row_encoding,
             model_identity=scorer.model_identity,
             elos=elos,
-            min_rating=DEFAULT_MIN_RATING,
-            max_rating=DEFAULT_MAX_RATING,
+            min_rating=min_rating,
+            max_rating=max_rating,
             target_prob=DEFAULT_TARGET_PROB,
             full_check_rate=DEFAULT_FULL_CHECK_RATE,
             sprint_check_rate=DEFAULT_SPRINT_CHECK_RATE,
@@ -898,73 +1171,112 @@ def run_rating_job(
         )
         t0 = time.time()
         processed_now = 0
-        next_report_at = ((already_done // progress_every) + 1) * progress_every if progress_every > 0 else 0
+        seeded_now = 0
+
+        seed_map: dict[str, tuple[int, int, int, int, int, int, int, int]] = {}
+        if seed_sidecar_path is not None:
+            seed_map = load_compatible_seed_rows(
+                seed_sidecar_path,
+                model_identity=scorer.model_identity,
+                elos=elos,
+                min_rating=min_rating,
+                max_rating=max_rating,
+                target_prob=DEFAULT_TARGET_PROB,
+                full_check_rate=DEFAULT_FULL_CHECK_RATE,
+                sprint_check_rate=DEFAULT_SPRINT_CHECK_RATE,
+            )
 
         try:
-            for batch in iter_pending_arrow_duel_rows(
-                src_conn, out_conn, layout.row_encoding, batch_size=batch_size, limit=limit
-            ):
-                q_mat = scorer.score_batch(batch, layout.row_encoding, elos)
-                orig_vals: Any = (
-                    np.fromiter((r.rating for r in batch), dtype=np.int32, count=len(batch))
-                    if np is not None
-                    else [r.rating for r in batch]
-                )
-                ad_full = solve_prompted_arrow_duel_batch(
-                    orig_vals,
-                    elos,
-                    q_mat,
-                    target_prob=DEFAULT_TARGET_PROB,
-                    check_rate=DEFAULT_FULL_CHECK_RATE,
-                )
-                ad_sprint = solve_prompted_arrow_duel_batch(
-                    orig_vals,
-                    elos,
-                    q_mat,
-                    target_prob=DEFAULT_TARGET_PROB,
-                    check_rate=DEFAULT_SPRINT_CHECK_RATE,
-                )
-                if np is not None:
-                    q_bp = np.clip(np.rint(np.asarray(q_mat, dtype=np.float32) * 10000.0), 0, 10000).astype(np.int32)
-                    insert_rows = [
-                        (
-                            batch[i].puzzle_id,
-                            int(orig_vals[i]),
-                            int(ad_full[i]),
-                            int(ad_sprint[i]),
-                            int(q_bp[i, 0]),
-                            int(q_bp[i, 1]),
-                            int(q_bp[i, 2]),
-                            int(q_bp[i, 3]),
-                            int(q_bp[i, 4]),
-                        )
-                        for i in range(len(batch))
-                    ]
+            done_ids: set[str] = set()
+            if already_done > 0:
+                for (pid,) in out_conn.execute("SELECT puzzle_id FROM arrow_duel_ratings"):
+                    done_ids.add(pid)
+
+            if seed_map:
+                seed_batch: list[tuple[Any, ...]] = []
+                seen_eligible = 0
+                if csv_mode:
+                    row_iter = (r for r in iter_csv_arrow_duel_rows(csv_paths) if r is not None)
                 else:
-                    insert_rows = [
-                        (
-                            batch[i].puzzle_id,
-                            int(orig_vals[i]),
-                            int(ad_full[i]),
-                            int(ad_sprint[i]),
-                            *(max(0, min(10000, int(round(float(q_mat[i][j]) * 10000.0)))) for j in range(5)),
-                        )
-                        for i in range(len(batch))
-                    ]
-                with out_conn:
-                    out_conn.executemany(
-                        """
-                        INSERT OR REPLACE INTO arrow_duel_ratings (
-                          puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
-                          q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        insert_rows,
+                    assert src_conn is not None
+                    where_sql = arrow_duel_input_sql(row_encoding)
+                    sql = f"SELECT p.id, p.rating FROM puzzles p WHERE {where_sql} ORDER BY p.id"
+                    if limit is not None:
+                        sql += f" LIMIT {int(limit)}"
+                    row_iter = (
+                        ArrowDuelPuzzleRow(pid, int(rt), "", "", "")
+                        for pid, rt in src_conn.execute(sql)
                     )
+                for item in row_iter:
+                    if limit is not None and seen_eligible >= limit:
+                        break
+                    seen_eligible += 1
+                    if item.puzzle_id in done_ids:
+                        continue
+                    cached = seed_map.get(item.puzzle_id)
+                    if cached is not None and cached[0] == item.rating:
+                        seed_batch.append((item.puzzle_id, *cached))
+                        done_ids.add(item.puzzle_id)
+                        seeded_now += 1
+                        if len(seed_batch) >= 20_000:
+                            with out_conn:
+                                out_conn.executemany(
+                                    """
+                                    INSERT OR REPLACE INTO arrow_duel_ratings (
+                                      puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
+                                      q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
+                                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    seed_batch,
+                                )
+                            seed_batch = []
+                if seed_batch:
+                    with out_conn:
+                        out_conn.executemany(
+                            """
+                            INSERT OR REPLACE INTO arrow_duel_ratings (
+                              puzzle_id, original_rating, arrow_duel_rating, arrow_duel_rating_sprint,
+                              q_700_bp, q_1100_bp, q_1500_bp, q_1900_bp, q_2300_bp
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            seed_batch,
+                        )
+                already_done += seeded_now
+                seed_map.clear()
+                if seeded_now > 0 and progress_every > 0:
+                    print(
+                        f"[seed] reused {seeded_now:,} exact rows from {seed_sidecar_path.name} "
+                        f"({already_done:,}/{effective_total:,} done before inference)",
+                        flush=True,
+                    )
+
+            t_infer = time.time()
+            next_report_at = ((already_done // progress_every) + 1) * progress_every if progress_every > 0 else 0
+
+            if csv_mode:
+                batch_iter = _iter_pending_csv_batches(
+                    csv_paths, done_ids=done_ids, batch_size=batch_size, limit=limit
+                )
+            else:
+                assert src_conn is not None
+                batch_iter = iter_pending_arrow_duel_rows(
+                    src_conn, out_conn, row_encoding, batch_size=batch_size, limit=limit
+                )
+
+            for batch in batch_iter:
+                _score_and_insert_batch(
+                    out_conn,
+                    scorer,
+                    batch,
+                    row_encoding,
+                    elos,
+                    min_rating=min_rating,
+                    max_rating=max_rating,
+                )
                 processed_now += len(batch)
                 done_total = already_done + processed_now
                 if progress_every > 0 and done_total >= next_report_at:
-                    dt = time.time() - t0
+                    dt = time.time() - t_infer
                     rate = processed_now / max(1e-6, dt)
                     eta = (effective_total - done_total) / max(1e-6, rate)
                     print(
@@ -985,9 +1297,11 @@ def run_rating_job(
             report = build_report(
                 out_conn,
                 identity,
-                total_pack_puzzles=layout.puzzle_count,
+                total_pack_puzzles=total_pack_puzzles,
                 total_eligible=total_eligible,
                 elapsed_seconds=elapsed,
+                min_rating=min_rating,
+                max_rating=max_rating,
             )
             if report_path is not None:
                 report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -996,18 +1310,59 @@ def run_rating_job(
         finally:
             out_conn.close()
     finally:
-        src_conn.close()
+        if src_conn is not None:
+            src_conn.close()
+
+
+def _iter_pending_csv_batches(
+    csv_paths: Sequence[Path],
+    *,
+    done_ids: set[str],
+    batch_size: int,
+    limit: int | None,
+):
+    batch: list[ArrowDuelPuzzleRow] = []
+    seen_eligible = 0
+    for row_or_none in iter_csv_arrow_duel_rows(csv_paths):
+        if row_or_none is None:
+            continue
+        if limit is not None and seen_eligible >= limit:
+            break
+        seen_eligible += 1
+        if row_or_none.puzzle_id in done_ids:
+            continue
+        batch.append(row_or_none)
+        if len(batch) >= batch_size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Compute Maia-backed Arrow Duel ratings for a Chessticize Core Pack SQLite DB."
+        description=(
+            "Compute Maia-backed Arrow Duel ratings for a Chessticize Core Pack SQLite DB "
+            "or a presolved Lichess CSV file / directory."
+        )
     )
-    parser.add_argument("input_pack", type=Path, help="Path to bundled-core-pack.sqlite")
+    parser.add_argument(
+        "input_pack",
+        type=Path,
+        help="Path to bundled-core-pack.sqlite, a presolved CSV file, or a directory of presolved CSV files",
+    )
     parser.add_argument("output_db", type=Path, help="Path to output sidecar SQLite database")
     parser.add_argument("--report", type=Path, default=None, help="Optional JSON report path")
     parser.add_argument("--model", default="5m", choices=["5m", "23m", "79m"], help="Maia-3 model alias")
     parser.add_argument("--device", default="auto", choices=["auto", "mps", "cuda", "cpu"])
+    parser.add_argument("--min-rating", type=int, default=DEFAULT_MIN_RATING)
+    parser.add_argument("--max-rating", type=int, default=DEFAULT_MAX_RATING)
+    parser.add_argument(
+        "--seed-sidecar",
+        type=Path,
+        default=None,
+        help="Optional compatible Maia-3 sidecar SQLite DB to reuse exact un-clamped rows from",
+    )
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--limit", type=int, default=None, help="Optional row limit for smoke runs")
     parser.add_argument("--overwrite", action="store_true")
@@ -1023,6 +1378,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_path=args.output_db,
         scorer=scorer,
         report_path=args.report,
+        min_rating=args.min_rating,
+        max_rating=args.max_rating,
+        seed_sidecar_path=args.seed_sidecar,
         batch_size=args.batch_size,
         limit=args.limit,
         overwrite=args.overwrite,
